@@ -18,6 +18,7 @@ from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
 from umap import UMAP
 
+from phenocoder.checkpoints import CHECKPOINT_DIR, EpochCheckpoint, read_resume_point
 from phenocoder.generator import (
     DatasetLoader,
     PatchGenerator,
@@ -672,12 +673,18 @@ class Phenocoder:
         plot: bool = True,
         n_preview: int = 300,
         plot_frac: float = 0.001,
+        resume_from: str | Path | None = None,
     ) -> None:
         """
         Train the initialized model with specified hyperparameters and callbacks.
 
         Performs model training with early stopping, learning rate reduction, and
         TensorBoard logging. Optionally generates visualization plots.
+
+        After every epoch the weights are checkpointed under ``<model_dir>/checkpoints/``
+        (``last.weights.h5``, ``best.weights.h5``, ``state.yaml``; see
+        ``phenocoder.checkpoints``), so a run that is stopped (e.g. by a job time limit)
+        loses at most one epoch.
 
         Args:
             n_epochs (int, optional): Maximum number of training epochs. Defaults to 100.
@@ -696,9 +703,18 @@ class Phenocoder:
                 Defaults to 300.
             plot_frac (float, optional): Fraction of data to use for latent space visualization.
                 Defaults to 0.001.
+            resume_from (str | Path | None, optional): ``model_dir`` of an earlier run with the
+                same architecture. Its last checkpointed weights and learning rate are loaded and
+                training continues at the next epoch (counting on to ``n_epochs`` in total); the
+                new run's checkpoints go to this model's own ``model_dir``, and its config records
+                ``resumed_from``. Adam's moment estimates and the early-stopping / learning-rate
+                patience counters start afresh. Defaults to None.
 
         Returns:
             None
+
+        Raises:
+            ValueError: If ``resume_from`` has no checkpoint or a different architecture.
 
         Example:
             >>> phenocoder.train(
@@ -715,12 +731,34 @@ class Phenocoder:
         if not self.dir_tensorboard.exists():
             self.dir_tensorboard.mkdir(parents=True, exist_ok=True)
 
+        initial_epoch, best = 0, None
+        if resume_from is not None:
+            state, weights = read_resume_point(resume_from, self.model_config)
+            self.model.build(tuple(self.model_config['input_shape']))
+            self.model.load_weights(weights)
+            initial_epoch = int(state['epoch'])
+            learning_rate = float(state['learning_rate'])
+            best = state.get('best_val_loss')
+            self.model_config['resumed_from'] = {
+                'model_dir': str(resume_from),
+                'epoch': initial_epoch,
+            }
+            with open(Path(self.model_dir, 'config.yaml'), 'w') as file:
+                yaml.dump(self.model_config, file)
+            if n_epochs <= initial_epoch:
+                warnings.warn(
+                    f'resume_from has {initial_epoch} epochs already, n_epochs={n_epochs}: '
+                    'nothing to train; raise n_epochs to continue',
+                    stacklevel=2,
+                )
+
         self.model.compile(optimizer=keras.optimizers.Adam(learning_rate=learning_rate))
 
         self.model.fit(
             self.data_generator_train,
             validation_data=self.data_generator_val,
             epochs=n_epochs,
+            initial_epoch=initial_epoch,
             callbacks=[
                 keras.callbacks.EarlyStopping(
                     monitor='val_loss',
@@ -733,6 +771,12 @@ class Phenocoder:
                     factor=factor_learning_rate,
                     patience=learning_rate_patience,
                     min_lr=min_learning_rate,
+                ),
+                # after ReduceLROnPlateau, so it records the rate the next epoch starts with
+                EpochCheckpoint(
+                    Path(self.model_dir, CHECKPOINT_DIR),
+                    best=best,
+                    input_shape=tuple(self.model_config['input_shape']),
                 ),
             ],
         )
