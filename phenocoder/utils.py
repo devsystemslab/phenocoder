@@ -88,15 +88,18 @@ def plot_latent_space(
     return_fig: bool = False,
 ) -> 'Figure | None':
     """
-    Plot UMAP visualization of the latent space colored by dataset and z-position.
+    Plot UMAP visualization of the latent space, one panel per model condition.
 
-    Generates a 2D UMAP projection of the latent space representations and creates
-    two scatter plots: one colored by dataset and one colored by z-stack position.
+    Generates a 2D UMAP projection of the latent space representations. For a
+    conditional model, one scatter plot per condition, coloured by it (a ``z``
+    condition as a z-stack gradient). For an unconditional model, one uncoloured
+    scatter plot.
 
     Args:
         model: Trained CVAE or CondCVAE model with encoder.
         generator: Data generator (SequenceGenerator) providing image patches.
-        oh_enc: One-hot encoder used for encoding conditions.
+        oh_enc: One-hot encoder used for encoding conditions; unused (may be None)
+            for an unconditional model.
         sample_frac (float, optional): Fraction of generator batches to sample for plotting.
             Defaults to 1 (use all data).
         show (bool, optional): Whether to display the plot. Defaults to True.
@@ -111,17 +114,24 @@ def plot_latent_space(
     if n_samples == 0:
         n_samples = 1
     idx = np.random.choice(range(len(generator)), n_samples, replace=False)
-    if generator.conditions is not None:
-        data, conditions = zip(*[generator[i] for i in idx])
-        data = np.concatenate(data, axis=0)
-        conditions = np.concatenate(conditions, axis=0)
-        z_mean, z_log_var, z = model.encoder.predict((data, conditions))
-    else:
-        generator.return_conditions = True
-        data, conditions = zip(*[generator[i] for i in idx])
-        data = np.concatenate(data, axis=0)
-        conditions = np.concatenate(conditions, axis=0)
+    if generator.conditions is None:
+        # Unconditional model: the generator yields patches only and there is no
+        # encoder of conditions, so there is nothing to colour by. One plain panel.
+        data = np.concatenate([generator[i] for i in idx], axis=0)
         z_mean, z_log_var, z = model.encoder.predict(data)
+        z_umap = reducer.fit_transform(z)
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(z_umap[:, 0], z_umap[:, 1], s=0.5)
+        ax.set_title('latent space (unconditional model)')
+        plt.tight_layout()
+        if show:
+            plt.show()
+        return fig if return_fig else None
+
+    data, conditions = zip(*[generator[i] for i in idx])
+    data = np.concatenate(data, axis=0)
+    conditions = np.concatenate(conditions, axis=0)
+    z_mean, z_log_var, z = model.encoder.predict((data, conditions))
 
     df_labels = pd.DataFrame(
         oh_enc.inverse_transform(conditions), columns=oh_enc.feature_names_in_.tolist()
