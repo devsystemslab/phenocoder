@@ -106,6 +106,16 @@ class CVAE(Model):
             name='reconstruction_loss_val'
         )
         self.kl_loss_tracker_val = keras.metrics.Mean(name='kl_loss_val')
+        # one part of the reconstruction loss per channel; the parts sum to it
+        n_channels = self.input_shape[-1]
+        self.channel_loss_trackers = [
+            keras.metrics.Mean(name=f'reconstruction_loss_ch{i}')
+            for i in range(n_channels)
+        ]
+        self.channel_loss_trackers_val = [
+            keras.metrics.Mean(name=f'reconstruction_loss_ch{i}_val')
+            for i in range(n_channels)
+        ]
 
     def build_encoder(self) -> keras.Model:
         """
@@ -179,7 +189,24 @@ class CVAE(Model):
             self.total_loss_tracker_val,
             self.reconstruction_loss_tracker_val,
             self.kl_loss_tracker_val,
+            *self.channel_loss_trackers,
+            *self.channel_loss_trackers_val,
         ]
+
+    def channel_losses(self, data, reconstruction):
+        """Reconstruction loss per channel: binary cross-entropy summed over pixels, averaged
+        over the batch. The parts sum to ``reconstruction_loss`` (which averages over channels
+        and multiplies by their number)."""
+        bce = ops.binary_crossentropy(data, reconstruction)  # (batch, y, x, channels)
+        return ops.mean(ops.sum(bce, axis=(1, 2)), axis=0)
+
+    def _channel_logs(self, trackers, data, reconstruction) -> dict:
+        per_channel = self.channel_losses(data, reconstruction)
+        logs = {}
+        for i, tracker in enumerate(trackers):
+            tracker.update_state(per_channel[i])
+            logs[f'reconstruction_loss_ch{i}'] = tracker.result()
+        return logs
 
     def train_step(self, data):
         if isinstance(data, tuple):
@@ -206,6 +233,7 @@ class CVAE(Model):
             'loss': self.total_loss_tracker.result(),
             'reconstruction_loss': self.reconstruction_loss_tracker.result(),
             'kl_loss': self.kl_loss_tracker.result(),
+            **self._channel_logs(self.channel_loss_trackers, data, reconstruction),
         }
 
     def test_step(self, data):
@@ -228,6 +256,7 @@ class CVAE(Model):
             'loss': self.total_loss_tracker_val.result(),
             'reconstruction_loss': self.reconstruction_loss_tracker_val.result(),
             'kl_loss': self.kl_loss_tracker_val.result(),
+            **self._channel_logs(self.channel_loss_trackers_val, data, reconstruction),
         }
 
 
@@ -364,6 +393,7 @@ class CondCVAE(CVAE):
             'loss': self.total_loss_tracker.result(),
             'reconstruction_loss': self.reconstruction_loss_tracker.result(),
             'kl_loss': self.kl_loss_tracker.result(),
+            **self._channel_logs(self.channel_loss_trackers, data, reconstruction),
         }
 
     @tf.function
@@ -386,4 +416,5 @@ class CondCVAE(CVAE):
             'loss': self.total_loss_tracker_val.result(),
             'reconstruction_loss': self.reconstruction_loss_tracker_val.result(),
             'kl_loss': self.kl_loss_tracker_val.result(),
+            **self._channel_logs(self.channel_loss_trackers_val, data, reconstruction),
         }
